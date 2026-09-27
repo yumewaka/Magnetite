@@ -29,6 +29,7 @@ use chrono::{DateTime, Duration, Utc};
 use magnetite_core::authz::Role;
 use magnetite_core::models::common::AuthMethod;
 use magnetite_core::models::Session;
+use magnetite_core::return_to::{percent_encode_component, sanitize_return_to};
 use magnetite_db::Db;
 
 mod client;
@@ -43,6 +44,15 @@ struct PendingFlow {
     provider: String,
     pkce_verifier: String,
     created_at: DateTime<Utc>,
+    /// Validated same-origin path to land on after login (e.g. a pending
+    /// `/oidc/authorize`); `None` → the dashboard.
+    return_to: Option<String>,
+}
+
+/// Query of `GET /auth/sso/{provider}/start`.
+#[derive(serde::Deserialize)]
+struct StartParams {
+    return_to: Option<String>,
 }
 
 /// Router state: the DB, this server's base URL, and the in-flight flows.
@@ -125,7 +135,13 @@ fn callback_uri(base_url: &str) -> String {
 }
 
 /// `GET /auth/sso/{provider}/start` — mint state + PKCE and redirect to the provider.
-async fn start(State(state): State<FederationState>, Path(provider): Path<String>) -> Response {
+/// An optional `return_to` (same-origin path only) is where the callback lands the
+/// user once logged in.
+async fn start(
+    State(state): State<FederationState>,
+    Path(provider): Path<String>,
+    Query(params): Query<StartParams>,
+) -> Response {
     let cfg = match state.db.provider_login_config(&provider).await {
         Ok(Some(cfg)) => cfg,
         Ok(None) => return login_error("unknown_or_disabled_provider"),
@@ -166,15 +182,20 @@ async fn start(State(state): State<FederationState>, Path(provider): Path<String
                 provider: provider.clone(),
                 pkce_verifier: verifier,
                 created_at: Utc::now(),
+                return_to: params
+                    .return_to
+                    .as_deref()
+                    .and_then(sanitize_return_to)
+                    .map(str::to_string),
             },
         );
     }
 
     let url = format!(
         "{authorize_url}?response_type=code&client_id={cid}&redirect_uri={ruri}&scope={scope}&state={state_tok}&code_challenge={challenge}&code_challenge_method=S256",
-        cid = urlencode(&cfg.client_id),
-        ruri = urlencode(&redirect_uri),
-        scope = urlencode(&scope),
+        cid = percent_encode_component(&cfg.client_id),
+        ruri = percent_encode_component(&redirect_uri),
+        scope = percent_encode_component(&scope),
     );
     Redirect::to(&url).into_response()
 }
@@ -280,16 +301,18 @@ async fn callback(
     let _ = state.db.touch_last_login(&subject).await;
     tracing::info!("federated login for '{subject}' via '{}'", flow.provider);
 
-    // Redirect home with the session cookie set.
+    // Redirect to where the login started from (validated at /start), else home, with
+    // the session cookie set.
     let cookie = format!(
         "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax",
         session.session_id
     );
+    let location = flow.return_to.unwrap_or_else(|| "/".to_string());
     (
         axum::http::StatusCode::SEE_OTHER,
         [
             (axum::http::header::SET_COOKIE, cookie),
-            (axum::http::header::LOCATION, "/".to_string()),
+            (axum::http::header::LOCATION, location),
         ],
     )
         .into_response()
@@ -353,16 +376,81 @@ fn random_token(bytes: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
-/// Minimal percent-encoding for query-parameter values.
-fn urlencode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// A federation state over a fresh DB holding one enabled Google provider.
+    async fn state_with_google() -> (FederationState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::connect(dir.path().join("db")).await.unwrap();
+        let provider = magnetite_core::domains::sso::model::Provider {
+            id: String::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            created_by: "admin".into(),
+            name: "google".into(),
+            provider_type: "google".into(),
+            issuer: None,
+            client_id: "cid".into(),
+            has_secret: false,
+            authorize_url: None,
+            token_url: None,
+            userinfo_url: None,
+            scopes: Vec::new(),
+            redirect_uri: String::new(),
+            auto_provision: false,
+            enabled: true,
+            admin_group: None,
+            operator_group: None,
+        };
+        db.save_provider(&provider, Some("secret")).await.unwrap();
+        (FederationState::new(db, "https://mag.example".into()), dir)
     }
-    out
+
+    async fn start_with(state: &FederationState, query: &str) -> StatusCode {
+        federation_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/sso/google/start{query}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    fn pending_return_tos(state: &FederationState) -> Vec<Option<String>> {
+        state
+            .flows
+            .lock()
+            .unwrap()
+            .values()
+            .map(|f| f.return_to.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn start_keeps_a_same_origin_return_to_for_the_callback() {
+        let (state, _dir) = state_with_google().await;
+        let status = start_with(&state, "?return_to=%2Foidc%2Fauthorize%3Fclient_id%3Dmag-1").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            pending_return_tos(&state),
+            vec![Some("/oidc/authorize?client_id=mag-1".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn start_drops_an_off_site_return_to() {
+        let (state, _dir) = state_with_google().await;
+        start_with(&state, "?return_to=https%3A%2F%2Fevil.example%2F").await;
+        start_with(&state, "?return_to=%2F%2Fevil.example").await;
+        start_with(&state, "").await;
+        assert_eq!(pending_return_tos(&state), vec![None, None, None]);
+    }
 }

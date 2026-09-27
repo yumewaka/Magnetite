@@ -3,13 +3,19 @@
 //! form. The form logs in to a local account or — when an embedded-LDAP provider
 //! is enabled — to Magnetite's own directory; upstream OAuth providers appear as
 //! "log in with …" buttons below it.
+//!
+//! A `return_to` query (set when the OIDC issuer bounces an unauthenticated
+//! `/oidc/authorize` here) is carried into every login path, so a successful login
+//! resumes that request and the user lands back in the application they came from.
 
 use crate::server_fns::auth::{
     list_login_providers, needs_setup, LdapLogin, LocalLogin, LoginProvider, SetupFirstAdmin,
 };
 use leptos::prelude::*;
+use leptos_router::hooks::use_query_map;
 use magnetite_core::domains::sso::model::is_redirect_provider;
 use magnetite_core::i18n::use_i18n;
+use magnetite_core::return_to::{with_return_to, RETURN_TO_PARAM};
 
 /// The login-page provider list, shared by the credential form and the buttons.
 type ProvidersResource = Resource<Result<Vec<LoginProvider>, ServerFnError>>;
@@ -44,6 +50,9 @@ fn LoginForm() -> impl IntoView {
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let providers: ProvidersResource = Resource::new(|| (), |_| list_login_providers());
+    // Post-login destination from the URL (validated server-side before use).
+    let query = use_query_map();
+    let return_to = Signal::derive(move || query.read().get(RETURN_TO_PARAM));
 
     // Enabled embedded-LDAP providers (credential-form logins, not redirects).
     let ldap_providers = move || {
@@ -72,18 +81,20 @@ fn LoginForm() -> impl IntoView {
     });
 
     let pending = move || local_login.pending().get() || ldap_login.pending().get();
-    // Show the error of whichever login ran last.
+    // Outcome of whichever login ran last: show its error, or follow the destination
+    // the server handed back with a full page load (it may be a non-UI route such as
+    // `/oidc/authorize`, which the client router cannot render). `Ok(None)` needs
+    // nothing here: the server already redirected to the dashboard.
     let last_error = RwSignal::new(Option::<String>::None);
-    Effect::new(move |_| {
-        if let Some(Err(e)) = local_login.value().get() {
-            last_error.set(Some(e.to_string()));
+    let on_result = move |result: Option<Result<Option<String>, ServerFnError>>| match result {
+        Some(Err(e)) => last_error.set(Some(e.to_string())),
+        Some(Ok(Some(destination))) => {
+            let _ = window().location().set_href(&destination);
         }
-    });
-    Effect::new(move |_| {
-        if let Some(Err(e)) = ldap_login.value().get() {
-            last_error.set(Some(e.to_string()));
-        }
-    });
+        _ => {}
+    };
+    Effect::new(move |_| on_result(local_login.value().get()));
+    Effect::new(move |_| on_result(ldap_login.value().get()));
     let error = move || last_error.get().map(|e| i18n.t(&e).to_string());
 
     let submit = move |ev: leptos::ev::SubmitEvent| {
@@ -95,12 +106,14 @@ fn LoginForm() -> impl IntoView {
                     provider,
                     username: username.get(),
                     password: password.get(),
+                    return_to: return_to.get(),
                 });
             }
             None => {
                 local_login.dispatch(LocalLogin {
                     username: username.get(),
                     password: password.get(),
+                    return_to: return_to.get(),
                 });
             }
         }
@@ -162,16 +175,20 @@ fn LoginForm() -> impl IntoView {
                 {move || i18n.t("login.submit")}
             </button>
         </form>
-        <SsoLoginOptions providers=providers/>
+        <SsoLoginOptions providers=providers return_to=return_to/>
     }
 }
 
 /// "Log in with …" buttons for each enabled upstream (redirect) SSO provider.
 /// Rendered only when at least one is configured; embedded-LDAP providers are served
 /// by the credential form instead. Each button is a full-page link to the axum
-/// federation start endpoint (not client-side routing).
+/// federation start endpoint (not client-side routing), carrying `return_to` so the
+/// federation callback lands the user where the login started.
 #[component]
-fn SsoLoginOptions(providers: ProvidersResource) -> impl IntoView {
+fn SsoLoginOptions(
+    providers: ProvidersResource,
+    return_to: Signal<Option<String>>,
+) -> impl IntoView {
     view! {
         <Suspense fallback=|| ()>
             {move || providers.get().map(|res| {
@@ -184,7 +201,8 @@ fn SsoLoginOptions(providers: ProvidersResource) -> impl IntoView {
                     return ().into_any();
                 }
                 let buttons = redirects.into_iter().map(|p| {
-                    let href = format!("/auth/sso/{}/start", p.name);
+                    let start = format!("/auth/sso/{}/start", p.name);
+                    let href = with_return_to(&start, return_to.get().as_deref());
                     view! { <a class="btn btn-secondary btn-block" href=href>{format!("{} でログイン", p.name)}</a> }
                 }).collect_view();
                 view! {

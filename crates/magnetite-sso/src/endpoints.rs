@@ -1,12 +1,13 @@
 //! OIDC endpoint handlers: discovery, JWKS, authorize, token, userinfo.
 
 use crate::{AuthCode, SsoState, CODE_TTL_SECS, TOKEN_TTL_SECS};
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, OriginalUri, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use base64::Engine;
 use chrono::{Duration, Utc};
 use magnetite_core::models::account::Session;
+use magnetite_core::return_to::{percent_encode_component, with_return_to, LOGIN_PATH};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,6 +66,7 @@ pub(crate) struct AuthorizeParams {
 pub(crate) async fn authorize(
     State(st): State<SsoState>,
     cookies: Cookies,
+    OriginalUri(original_uri): OriginalUri,
     Query(p): Query<AuthorizeParams>,
 ) -> Response {
     let (Some(client_id), Some(redirect_uri)) = (p.client_id.clone(), p.redirect_uri.clone())
@@ -108,9 +110,11 @@ pub(crate) async fn authorize(
 
     // Authenticate the end user via the portal session cookie.
     let Some(session) = current_session(&st, &cookies).await else {
-        // Not logged in — bounce to the portal login page (return_to round-trip
-        // deferred).
-        return Redirect::to("/auth/login").into_response();
+        // Not logged in — send the user to the portal login page, carrying this exact
+        // authorize request so a successful login resumes it (and the client gets its
+        // code) instead of stranding the user on the portal dashboard.
+        let resume = original_uri.path_and_query().map(|pq| pq.as_str());
+        return Redirect::to(&with_return_to(LOGIN_PATH, resume)).into_response();
     };
 
     // Issue a single-use authorization code.
@@ -136,7 +140,7 @@ pub(crate) async fn authorize(
 
     let mut url = format!("{redirect_uri}?code={code}");
     if let Some(s) = state {
-        url.push_str(&format!("&state={}", percent_encode(&s)));
+        url.push_str(&format!("&state={}", percent_encode_component(&s)));
     }
     Redirect::to(&url).into_response()
 }
@@ -483,7 +487,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 fn redirect_error(redirect_uri: &str, error: &str, state: Option<&str>) -> Response {
     let mut url = format!("{redirect_uri}?error={error}");
     if let Some(s) = state {
-        url.push_str(&format!("&state={}", percent_encode(s)));
+        url.push_str(&format!("&state={}", percent_encode_component(s)));
     }
     Redirect::to(&url).into_response()
 }
@@ -494,20 +498,6 @@ fn token_error(status: StatusCode, error: &str, description: &str) -> Response {
         Json(serde_json::json!({ "error": error, "error_description": description })),
     )
         .into_response()
-}
-
-/// Minimal percent-encoding for opaque query values (`state`).
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -654,7 +644,7 @@ mod tests {
         // /authorize with a valid session cookie → 302 to redirect_uri?code=...
         let auth_uri = format!(
             "/oidc/authorize?response_type=code&client_id={client_id}&redirect_uri={}&scope=openid%20email&state=xyz&code_challenge={challenge}&code_challenge_method=S256",
-            percent_encode(redirect)
+            percent_encode_component(redirect)
         );
         let resp = app
             .clone()
@@ -683,7 +673,7 @@ mod tests {
         // /token: exchange the code (client_secret_post + PKCE verifier).
         let form = format!(
             "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={client_id}&client_secret={secret}&code_verifier={verifier}",
-            percent_encode(redirect)
+            percent_encode_component(redirect)
         );
         let resp = app
             .clone()
@@ -719,7 +709,7 @@ mod tests {
         // The code is single-use: a replay fails.
         let replay = format!(
             "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={client_id}&client_secret={secret}&code_verifier={verifier}",
-            percent_encode(redirect)
+            percent_encode_component(redirect)
         );
         let resp = app
             .clone()
@@ -766,7 +756,7 @@ mod tests {
         let challenge = pkce_s256(verifier);
         let auth_uri = format!(
             "/oidc/authorize?response_type=code&client_id={client_id}&redirect_uri={}&scope=openid&code_challenge={challenge}&code_challenge_method=S256",
-            percent_encode(redirect)
+            percent_encode_component(redirect)
         );
         let resp = app
             .clone()
@@ -791,7 +781,7 @@ mod tests {
         // Wrong PKCE verifier → invalid_grant.
         let form = format!(
             "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={client_id}&client_secret={secret}&code_verifier=WRONG",
-            percent_encode(redirect)
+            percent_encode_component(redirect)
         );
         let resp = app
             .oneshot(
@@ -817,7 +807,7 @@ mod tests {
 
         let auth_uri = format!(
             "/oidc/authorize?response_type=code&client_id={client_id}&redirect_uri={}&scope=openid&code_challenge=abc&code_challenge_method=S256",
-            percent_encode(redirect)
+            percent_encode_component(redirect)
         );
         let resp = app
             .oneshot(
@@ -829,7 +819,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        // The portal's login page lives at /auth/login (not /login).
-        assert_eq!(resp.headers().get("location").unwrap(), "/auth/login");
+        // The portal's login page (/auth/login), carrying the whole authorize request
+        // so a successful login resumes it.
+        let expected = format!(
+            "/auth/login?return_to={}",
+            percent_encode_component(&auth_uri)
+        );
+        assert_eq!(resp.headers().get("location").unwrap(), expected.as_str());
     }
 }

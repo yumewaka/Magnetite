@@ -124,6 +124,7 @@ pub async fn setup_first_admin(username: String, password: String) -> Result<(),
         LoginIdentity::local(&account.username, account.role),
     )
     .await?;
+    leptos_axum::redirect("/");
     Ok(())
 }
 
@@ -151,9 +152,9 @@ impl LoginIdentity {
     }
 }
 
-/// Create a session for `identity`, set the session cookie, and issue a redirect to
-/// the dashboard. Returns the new session id (for the audit record). Shared by local
-/// login, embedded-LDAP login and first-run setup.
+/// Create a session for `identity` and set the session cookie. Returns the new
+/// session id (for the audit record). Where the browser goes next is up to the
+/// caller. Shared by local login, embedded-LDAP login and first-run setup.
 #[cfg(feature = "ssr")]
 async fn start_session(
     state: &crate::state::AppState,
@@ -197,9 +198,21 @@ async fn start_session(
         .same_site(tower_cookies::cookie::SameSite::Lax)
         .into();
     cookies.add(cookie);
-
-    leptos_axum::redirect("/");
     Ok(session.session_id)
+}
+
+/// Where a successful login sends the browser. A valid same-origin `return_to`
+/// (e.g. the `/oidc/authorize` request that bounced an unauthenticated user here) is
+/// handed back for the browser to load with a full navigation — it may be a non-UI
+/// route the client router cannot render. Otherwise the dashboard, via the usual
+/// server-function redirect, and `None`.
+#[cfg(feature = "ssr")]
+fn finish_login(return_to: Option<&str>) -> Option<String> {
+    let target = return_to.and_then(magnetite_core::return_to::sanitize_return_to);
+    if target.is_none() {
+        leptos_axum::redirect("/");
+    }
+    target.map(str::to_string)
 }
 
 /// Record a login attempt in the audit log (best-effort).
@@ -235,9 +248,15 @@ async fn audit_login(
         .await;
 }
 
-/// Authenticate with a local username/password, establishing a session.
+/// Authenticate with a local username/password, establishing a session. Returns the
+/// post-login destination for the browser to load when `return_to` is a valid
+/// same-origin path, else `None` (redirected to the dashboard).
 #[server(LocalLogin, "/api")]
-pub async fn local_login(username: String, password: String) -> Result<(), ServerFnError> {
+pub async fn local_login(
+    username: String,
+    password: String,
+    return_to: Option<String>,
+) -> Result<Option<String>, ServerFnError> {
     use crate::state::AppState;
     use magnetite_core::authz::Role;
 
@@ -266,7 +285,7 @@ pub async fn local_login(username: String, password: String) -> Result<(), Serve
         None,
     )
     .await;
-    Ok(())
+    Ok(finish_login(return_to.as_deref()))
 }
 
 /// Authenticate against Magnetite's own embedded LDAP directory through the enabled
@@ -274,13 +293,15 @@ pub async fn local_login(username: String, password: String) -> Result<(), Serve
 /// bind would) and the portal role comes from the user's directory groups: the
 /// provider's Admin group, then its Operator group, else `Viewer` only when the
 /// provider auto-provisions. Every refusal returns the same generic error so the
-/// form never reveals whether the account exists or merely lacks a role.
+/// form never reveals whether the account exists or merely lacks a role. The return
+/// value is the post-login destination, as for [`local_login`].
 #[server(LdapLogin, "/api")]
 pub async fn ldap_login(
     provider: String,
     username: String,
     password: String,
-) -> Result<(), ServerFnError> {
+    return_to: Option<String>,
+) -> Result<Option<String>, ServerFnError> {
     use crate::state::AppState;
     use magnetite_core::authz::Role;
     use magnetite_core::domains::sso::model::PROVIDER_TYPE_LDAP;
@@ -360,7 +381,7 @@ pub async fn ldap_login(
         Some(detail),
     )
     .await;
-    Ok(())
+    Ok(finish_login(return_to.as_deref()))
 }
 
 /// Log out: revoke the session and clear the cookie (AC-05b / 09 §6.5).

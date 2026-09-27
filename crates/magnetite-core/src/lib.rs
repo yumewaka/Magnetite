@@ -22,6 +22,7 @@ pub mod error;
 pub mod i18n;
 pub mod models;
 pub mod password;
+pub mod return_to;
 
 pub use authz::{ActionClass, Decision, Role};
 pub use config::{AppConfig, DomainConfig, DomainServerConfig, LdapConsumerConfig, RelayConfig};
