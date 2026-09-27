@@ -39,6 +39,11 @@ struct ProviderRecord {
     redirect_uri: String,
     auto_provision: bool,
     enabled: bool,
+    /// `ldap` providers only (absent on rows written before they existed → `None`).
+    #[serde(default)]
+    admin_group: Option<String>,
+    #[serde(default)]
+    operator_group: Option<String>,
     created_at: String,
     updated_at: String,
     created_by: String,
@@ -63,6 +68,8 @@ impl ProviderRecord {
             redirect_uri: self.redirect_uri,
             auto_provision: self.auto_provision,
             enabled: self.enabled,
+            admin_group: self.admin_group,
+            operator_group: self.operator_group,
         }
     }
 }
@@ -234,6 +241,8 @@ impl Db {
             redirect_uri: rec.redirect_uri,
             auto_provision: rec.auto_provision,
             enabled: rec.enabled,
+            admin_group: rec.admin_group,
+            operator_group: rec.operator_group,
         }))
     }
 
@@ -280,6 +289,8 @@ impl Db {
                 redirect_uri: provider.redirect_uri.clone(),
                 auto_provision: provider.auto_provision,
                 enabled: provider.enabled,
+                admin_group: provider.admin_group.clone(),
+                operator_group: provider.operator_group.clone(),
                 created_at: now.clone(),
                 updated_at: now,
                 created_by: provider.created_by.clone(),
@@ -293,7 +304,7 @@ impl Db {
             // Keep the existing secret unless a new one is provided.
             let updated: Vec<ProviderRecord> = self
                 .inner
-                .query("UPDATE type::record('sso_provider', $id) SET provider_type = $pt, issuer = $iss, client_id = $cid, authorize_url = $au, token_url = $tu, userinfo_url = $uu, scopes = $sc, redirect_uri = $ru, auto_provision = $ap, enabled = $en, updated_at = $t")
+                .query("UPDATE type::record('sso_provider', $id) SET provider_type = $pt, issuer = $iss, client_id = $cid, authorize_url = $au, token_url = $tu, userinfo_url = $uu, scopes = $sc, redirect_uri = $ru, auto_provision = $ap, enabled = $en, admin_group = $ag, operator_group = $og, updated_at = $t")
                 .bind(("id", provider.id.clone()))
                 .bind(("pt", provider.provider_type.clone()))
                 .bind(("iss", provider.issuer.clone()))
@@ -305,6 +316,8 @@ impl Db {
                 .bind(("ru", provider.redirect_uri.clone()))
                 .bind(("ap", provider.auto_provision))
                 .bind(("en", provider.enabled))
+                .bind(("ag", provider.admin_group.clone()))
+                .bind(("og", provider.operator_group.clone()))
                 .bind(("t", now.clone()))
                 .await?
                 .take(0)?;
@@ -617,6 +630,11 @@ pub struct ReplProvider {
     pub redirect_uri: String,
     pub auto_provision: bool,
     pub enabled: bool,
+    /// `ldap` role groups; `serde(default)` so a feed from an older peer still parses.
+    #[serde(default)]
+    pub admin_group: Option<String>,
+    #[serde(default)]
+    pub operator_group: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub created_by: String,
@@ -720,6 +738,8 @@ impl Db {
                 redirect_uri: p.redirect_uri,
                 auto_provision: p.auto_provision,
                 enabled: p.enabled,
+                admin_group: p.admin_group,
+                operator_group: p.operator_group,
                 created_at: p.created_at,
                 updated_at: p.updated_at,
                 created_by: p.created_by,
@@ -791,6 +811,8 @@ impl Db {
                 redirect_uri: p.redirect_uri.clone(),
                 auto_provision: p.auto_provision,
                 enabled: p.enabled,
+                admin_group: p.admin_group.clone(),
+                operator_group: p.operator_group.clone(),
                 created_at: p.created_at.clone(),
                 updated_at: p.updated_at.clone(),
                 created_by: p.created_by.clone(),
@@ -923,7 +945,66 @@ mod tests {
             redirect_uri: "https://mag.example.com/cb".into(),
             auto_provision: false,
             enabled: true,
+            admin_group: None,
+            operator_group: None,
         }
+    }
+
+    #[tokio::test]
+    async fn ldap_provider_role_groups_round_trip_and_update() {
+        let (db, _dir) = test_db().await;
+        let mut p = provider("Directory");
+        p.provider_type = "ldap".into();
+        p.client_id = String::new();
+        p.admin_group = Some("mag-admins".into());
+        let saved = db.save_provider(&p, None).await.unwrap();
+        assert_eq!(saved.admin_group.as_deref(), Some("mag-admins"));
+        assert_eq!(saved.operator_group, None);
+
+        let mut edit = saved.clone();
+        edit.operator_group = Some("mag-ops".into());
+        db.save_provider(&edit, None).await.unwrap();
+        let cfg = db
+            .provider_login_config("Directory")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.provider_type, "ldap");
+        assert_eq!(cfg.admin_group.as_deref(), Some("mag-admins"));
+        assert_eq!(cfg.operator_group.as_deref(), Some("mag-ops"));
+
+        // The role groups replicate to a peer.
+        let feed = db.sso_repl_feed().await.unwrap();
+        let (peer, _d2) = test_db().await;
+        peer.apply_sso_repl(&feed).await.unwrap();
+        let peer_cfg = peer
+            .provider_login_config("Directory")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(peer_cfg.operator_group.as_deref(), Some("mag-ops"));
+    }
+
+    #[tokio::test]
+    async fn provider_row_written_before_role_groups_still_loads() {
+        let (db, _dir) = test_db().await;
+        // A row as stored by a build that predates the role-group columns.
+        db.inner
+            .query(
+                "CREATE sso_provider CONTENT { name: 'Legacy', provider_type: 'google', \
+                 issuer: NONE, client_id: 'cid', client_secret: 's', authorize_url: NONE, \
+                 token_url: NONE, userinfo_url: NONE, scopes: '[]', redirect_uri: '', \
+                 auto_provision: false, enabled: true, created_at: '2026-01-01T00:00:00Z', \
+                 updated_at: '2026-01-01T00:00:00Z', created_by: 'admin' }",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let list = db.list_sso_providers().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].admin_group, None);
+        assert_eq!(list[0].operator_group, None);
     }
 
     #[tokio::test]

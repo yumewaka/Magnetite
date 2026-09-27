@@ -108,8 +108,9 @@ pub(crate) async fn authorize(
 
     // Authenticate the end user via the portal session cookie.
     let Some(session) = current_session(&st, &cookies).await else {
-        // Not logged in — bounce to the portal login (return_to round-trip deferred).
-        return Redirect::to("/login").into_response();
+        // Not logged in — bounce to the portal login page (return_to round-trip
+        // deferred).
+        return Redirect::to("/auth/login").into_response();
     };
 
     // Issue a single-use authorization code.
@@ -828,6 +829,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(resp.headers().get("location").unwrap(), "/login");
+        // The portal's login page lives at /auth/login (not /login).
+        assert_eq!(resp.headers().get("location").unwrap(), "/auth/login");
     }
 }

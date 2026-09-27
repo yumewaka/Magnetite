@@ -74,7 +74,9 @@ pub async fn save_provider(provider: Provider, secret: String) -> Result<(), Ser
     use crate::server_fns::auth::require;
     use crate::state::AppState;
     use magnetite_core::authz::ActionClass;
-    use magnetite_core::domains::sso::validate::{check_custom_urls, check_provider};
+    use magnetite_core::domains::sso::validate::{
+        check_custom_urls, check_ldap_roles, check_provider,
+    };
     use magnetite_core::models::common::ActionKind;
 
     let user = require(ActionClass::Write).await?;
@@ -93,6 +95,13 @@ pub async fn save_provider(provider: Provider, secret: String) -> Result<(), Ser
         provider.authorize_url.as_deref().unwrap_or(""),
         provider.token_url.as_deref().unwrap_or(""),
         provider.userinfo_url.as_deref().unwrap_or(""),
+    )
+    .map_err(ServerFnError::new)?;
+    check_ldap_roles(
+        &provider.provider_type,
+        provider.admin_group.as_deref(),
+        provider.operator_group.as_deref(),
+        provider.auto_provision,
     )
     .map_err(ServerFnError::new)?;
     let secret_opt = if has_secret_input {

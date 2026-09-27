@@ -1,5 +1,6 @@
 //! Authentication server functions (F-01/F-10): current user, first-run setup,
-//! local login and logout. SSO login start is a Phase-1 stub.
+//! local login, embedded-LDAP login and logout. Upstream OAuth logins run through
+//! the federation router (`/auth/sso/{provider}/start`), not a server function.
 
 use leptos::prelude::*;
 use magnetite_core::models::CurrentUser;
@@ -55,9 +56,10 @@ pub async fn needs_setup() -> Result<bool, ServerFnError> {
     Ok(!has)
 }
 
-/// A login button for an enabled upstream SSO provider (name + type). Safe to expose
+/// An enabled SSO provider as the login page sees it (name + type). Safe to expose
 /// unauthenticated: it carries no secret, only what the login page needs to render a
-/// "log in with …" link to `/auth/sso/{name}/start`.
+/// "log in with …" link to `/auth/sso/{name}/start` or, for the embedded-LDAP type,
+/// a login-destination choice on the credential form.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LoginProvider {
     pub name: String,
@@ -117,18 +119,46 @@ pub async fn setup_first_admin(username: String, password: String) -> Result<(),
         .await;
 
     // Auto-login the freshly created admin so the UI advances to the dashboard.
-    start_session(&state, &account.username, account.role).await?;
+    start_session(
+        &state,
+        LoginIdentity::local(&account.username, account.role),
+    )
+    .await?;
     Ok(())
 }
 
-/// Create a session for `subject`, set the session cookie, and issue a redirect
-/// to the dashboard. Shared by local login and first-run setup.
+/// Who a new session is for and how they authenticated.
+#[cfg(feature = "ssr")]
+struct LoginIdentity {
+    subject: String,
+    role: magnetite_core::authz::Role,
+    auth_method: magnetite_core::models::common::AuthMethod,
+    display_name: Option<String>,
+    email: Option<String>,
+}
+
+#[cfg(feature = "ssr")]
+impl LoginIdentity {
+    /// A local portal account (display name = username).
+    fn local(username: &str, role: magnetite_core::authz::Role) -> Self {
+        Self {
+            subject: username.to_string(),
+            role,
+            auth_method: magnetite_core::models::common::AuthMethod::Local,
+            display_name: Some(username.to_string()),
+            email: None,
+        }
+    }
+}
+
+/// Create a session for `identity`, set the session cookie, and issue a redirect to
+/// the dashboard. Returns the new session id (for the audit record). Shared by local
+/// login, embedded-LDAP login and first-run setup.
 #[cfg(feature = "ssr")]
 async fn start_session(
     state: &crate::state::AppState,
-    subject: &str,
-    role: magnetite_core::authz::Role,
-) -> Result<(), ServerFnError> {
+    identity: LoginIdentity,
+) -> Result<String, ServerFnError> {
     use chrono::Utc;
     use magnetite_core::models::common::AuthMethod;
     use magnetite_core::models::Session;
@@ -137,11 +167,11 @@ async fn start_session(
     let now = Utc::now();
     let session = Session {
         session_id: uuid::Uuid::new_v4().to_string(),
-        subject: subject.to_string(),
-        auth_method: AuthMethod::Local,
-        role,
-        display_name: Some(subject.to_string()),
-        email: None,
+        subject: identity.subject,
+        auth_method: identity.auth_method,
+        role: identity.role,
+        display_name: identity.display_name,
+        email: identity.email,
         sso_tokens: None,
         login_ip: client_ip().await,
         created_at: now,
@@ -153,12 +183,15 @@ async fn start_session(
         .create_session(&session)
         .await
         .map_err(|e| ServerFnError::new(format!("session create failed: {e}")))?;
-    let _ = state.db.touch_last_login(subject).await;
+    // Only a local account has a row to stamp; a directory user may share the name.
+    if identity.auth_method == AuthMethod::Local {
+        let _ = state.db.touch_last_login(&session.subject).await;
+    }
 
     let cookies: Cookies = leptos_axum::extract()
         .await
         .map_err(|e| ServerFnError::new(format!("cookie extract failed: {e}")))?;
-    let cookie: Cookie = Cookie::build((SESSION_COOKIE_NAME, session.session_id))
+    let cookie: Cookie = Cookie::build((SESSION_COOKIE_NAME, session.session_id.clone()))
         .path("/")
         .http_only(true)
         .same_site(tower_cookies::cookie::SameSite::Lax)
@@ -166,91 +199,167 @@ async fn start_session(
     cookies.add(cookie);
 
     leptos_axum::redirect("/");
-    Ok(())
+    Ok(session.session_id)
+}
+
+/// Record a login attempt in the audit log (best-effort).
+#[cfg(feature = "ssr")]
+async fn audit_login(
+    state: &crate::state::AppState,
+    actor: &str,
+    role: magnetite_core::authz::Role,
+    target_id: &str,
+    success: bool,
+    detail: Option<serde_json::Value>,
+) {
+    use magnetite_core::models::common::{ActionKind, OpResult};
+    use magnetite_core::models::NewAuditEntry;
+
+    let _ = state
+        .db
+        .append_audit(NewAuditEntry {
+            actor: actor.to_string(),
+            actor_role: role,
+            domain: magnetite_core::domain::DomainKey::Portal,
+            action: ActionKind::Login,
+            target_kind: "session".into(),
+            target_id: target_id.to_string(),
+            result: if success {
+                OpResult::Success
+            } else {
+                OpResult::Failure
+            },
+            ip: client_ip().await,
+            detail,
+        })
+        .await;
 }
 
 /// Authenticate with a local username/password, establishing a session.
 #[server(LocalLogin, "/api")]
 pub async fn local_login(username: String, password: String) -> Result<(), ServerFnError> {
     use crate::state::AppState;
-    use chrono::Utc;
-    use magnetite_core::models::common::{ActionKind, AuthMethod, OpResult};
-    use magnetite_core::models::{NewAuditEntry, Session};
-    use tower_cookies::{Cookie, Cookies};
+    use magnetite_core::authz::Role;
 
     let state = expect_context::<AppState>();
-    let ip = client_ip().await;
-
     let account = state
         .db
         .verify_login(&username, &password)
         .await
         .map_err(|e| ServerFnError::new(format!("login failed: {e}")))?;
-
     let Some(account) = account else {
-        let _ = state
-            .db
-            .append_audit(NewAuditEntry {
-                actor: username.clone(),
-                actor_role: magnetite_core::authz::Role::Viewer,
-                domain: magnetite_core::domain::DomainKey::Portal,
-                action: ActionKind::Login,
-                target_kind: "session".into(),
-                target_id: username.clone(),
-                result: OpResult::Failure,
-                ip,
-                detail: None,
-            })
-            .await;
+        audit_login(&state, &username, Role::Viewer, &username, false, None).await;
         return Err(ServerFnError::new("login.error".to_string()));
     };
 
-    let now = Utc::now();
-    let session = Session {
-        session_id: uuid::Uuid::new_v4().to_string(),
-        subject: account.username.clone(),
-        auth_method: AuthMethod::Local,
-        role: account.role,
-        display_name: Some(account.username.clone()),
-        email: None,
-        sso_tokens: None,
-        login_ip: ip.clone(),
-        created_at: now,
-        expires_at: now + chrono::Duration::hours(24),
-        revoked_at: None,
-    };
-    state
+    let session_id = start_session(
+        &state,
+        LoginIdentity::local(&account.username, account.role),
+    )
+    .await?;
+    audit_login(
+        &state,
+        &account.username,
+        account.role,
+        &session_id,
+        true,
+        None,
+    )
+    .await;
+    Ok(())
+}
+
+/// Authenticate against Magnetite's own embedded LDAP directory through the enabled
+/// `ldap` SSO provider `provider`. The password is verified in-process (as a simple
+/// bind would) and the portal role comes from the user's directory groups: the
+/// provider's Admin group, then its Operator group, else `Viewer` only when the
+/// provider auto-provisions. Every refusal returns the same generic error so the
+/// form never reveals whether the account exists or merely lacks a role.
+#[server(LdapLogin, "/api")]
+pub async fn ldap_login(
+    provider: String,
+    username: String,
+    password: String,
+) -> Result<(), ServerFnError> {
+    use crate::state::AppState;
+    use magnetite_core::authz::Role;
+    use magnetite_core::domains::sso::model::PROVIDER_TYPE_LDAP;
+    use magnetite_core::models::common::AuthMethod;
+
+    let state = expect_context::<AppState>();
+    let refuse =
+        |reason: &'static str| serde_json::json!({ "provider": provider, "reason": reason });
+
+    let cfg = state
         .db
-        .create_session(&session)
+        .provider_login_config(&provider)
         .await
-        .map_err(|e| ServerFnError::new(format!("session create failed: {e}")))?;
-    let _ = state.db.touch_last_login(&account.username).await;
-    let _ = state
-        .db
-        .append_audit(NewAuditEntry {
-            actor: account.username.clone(),
-            actor_role: account.role,
-            domain: magnetite_core::domain::DomainKey::Portal,
-            action: ActionKind::Login,
-            target_kind: "session".into(),
-            target_id: session.session_id.clone(),
-            result: OpResult::Success,
-            ip,
-            detail: None,
-        })
+        .map_err(|e| ServerFnError::new(format!("login failed: {e}")))?
+        .filter(|c| c.provider_type == PROVIDER_TYPE_LDAP);
+    let Some(cfg) = cfg else {
+        audit_login(
+            &state,
+            &username,
+            Role::Viewer,
+            &username,
+            false,
+            Some(refuse("unknown_or_disabled_provider")),
+        )
         .await;
+        return Err(ServerFnError::new("login.error".to_string()));
+    };
 
-    let cookies: Cookies = leptos_axum::extract()
+    let identity = state
+        .db
+        .authenticate_ldap_user(&username, &password)
         .await
-        .map_err(|e| ServerFnError::new(format!("cookie extract failed: {e}")))?;
-    let cookie: Cookie = Cookie::build((SESSION_COOKIE_NAME, session.session_id))
-        .path("/")
-        .http_only(true)
-        .same_site(tower_cookies::cookie::SameSite::Lax)
-        .into();
-    cookies.add(cookie);
+        .map_err(|e| ServerFnError::new(format!("login failed: {e}")))?;
+    let Some(identity) = identity else {
+        audit_login(
+            &state,
+            &username,
+            Role::Viewer,
+            &username,
+            false,
+            Some(refuse("bad_credentials")),
+        )
+        .await;
+        return Err(ServerFnError::new("login.error".to_string()));
+    };
+    let Some(role) = cfg.ldap_login_role(&identity.groups) else {
+        audit_login(
+            &state,
+            &identity.login,
+            Role::Viewer,
+            &identity.login,
+            false,
+            Some(refuse("no_role_group")),
+        )
+        .await;
+        return Err(ServerFnError::new("login.error".to_string()));
+    };
 
-    leptos_axum::redirect("/");
+    let session_id = start_session(
+        &state,
+        LoginIdentity {
+            subject: identity.login.clone(),
+            role,
+            auth_method: AuthMethod::Ldap,
+            display_name: identity.display_name,
+            email: identity.email,
+        },
+    )
+    .await?;
+    let detail = serde_json::json!({ "provider": provider, "dn": identity.dn });
+    audit_login(
+        &state,
+        &identity.login,
+        role,
+        &session_id,
+        true,
+        Some(detail),
+    )
+    .await;
     Ok(())
 }
 

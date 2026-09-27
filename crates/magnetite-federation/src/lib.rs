@@ -134,6 +134,11 @@ async fn start(State(state): State<FederationState>, Path(provider): Path<String
             return login_error("server_error");
         }
     };
+    // The embedded-LDAP provider logs in through the portal's credential form, not a
+    // redirect; say so instead of the misleading "URLs unconfigured".
+    if !magnetite_core::domains::sso::model::is_redirect_provider(&cfg.provider_type) {
+        return login_error("provider_not_redirect");
+    }
     let Some((authorize_url, _, _)) = resolve_urls(&cfg) else {
         return login_error("provider_urls_unconfigured");
     };

@@ -97,6 +97,8 @@ pub enum OpResult {
 pub enum AuthMethod {
     Local,
     Sso,
+    /// Credentials verified against Magnetite's own embedded LDAP directory.
+    Ldap,
 }
 
 /// Notification target kind (07 §3.4).

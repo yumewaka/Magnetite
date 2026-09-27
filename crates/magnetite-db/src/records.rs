@@ -99,6 +99,7 @@ impl SessionRecord {
             auth_method: match session.auth_method {
                 AuthMethod::Local => "local".into(),
                 AuthMethod::Sso => "sso".into(),
+                AuthMethod::Ldap => "ldap".into(),
             },
             role: session.role.as_str().to_string(),
             display_name: session.display_name.clone(),
@@ -118,10 +119,10 @@ impl SessionRecord {
         Session {
             session_id: self.session_id,
             subject: self.subject,
-            auth_method: if self.auth_method == "sso" {
-                AuthMethod::Sso
-            } else {
-                AuthMethod::Local
+            auth_method: match self.auth_method.as_str() {
+                "sso" => AuthMethod::Sso,
+                "ldap" => AuthMethod::Ldap,
+                _ => AuthMethod::Local,
             },
             role: Role::from_str(&self.role).unwrap_or_default(),
             display_name: self.display_name,

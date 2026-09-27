@@ -39,7 +39,7 @@ pub use ad::{AdGroup, AdPrincipal, IncomingLink, StoredLink};
 pub use addc_dns::{dc_locator_records, DcLocatorRecord};
 pub use alerts::NewAlert;
 pub use error::{DbError, DbResult};
-pub use ldap::{FsmoOwners, LdapAttrChange, LdapModifyOp};
+pub use ldap::{FsmoOwners, LdapAttrChange, LdapLoginIdentity, LdapModifyOp};
 pub use logs::NewLogEntry;
 pub use mail::QueuedForward;
 pub use metrics::{spawn_health_guarded, spawn_supervised, task_panic_count};

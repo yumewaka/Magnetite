@@ -51,6 +51,7 @@ pub fn register_server_functions() {
     server_fn::axum::register_explicit::<auth::ListLoginProviders>();
     server_fn::axum::register_explicit::<auth::SetupFirstAdmin>();
     server_fn::axum::register_explicit::<auth::LocalLogin>();
+    server_fn::axum::register_explicit::<auth::LdapLogin>();
     server_fn::axum::register_explicit::<auth::Logout>();
     server_fn::axum::register_explicit::<shell::GetShellInfo>();
     server_fn::axum::register_explicit::<shell::GetDashboardCards>();

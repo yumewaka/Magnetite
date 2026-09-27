@@ -15,6 +15,7 @@ use magnetite_core::domains::ldap::model::{
     LdapOu, LdapSyncState, LdapUser, TreeNode, OC_CONTAINER, OC_DOMAIN, OC_GROUP, OC_OU, OC_USER,
 };
 use magnetite_core::domains::ldap::validate::{build_dn, normalize_dn};
+use magnetite_core::domains::sso::model::GroupMembership;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use surrealdb::types::{RecordId, SurrealValue};
@@ -146,6 +147,24 @@ impl EntryRecord {
         serde_json::from_str(&self.attributes).unwrap_or_default()
     }
 
+    /// Whether `password` authenticates this entry: it must be enabled and carry a
+    /// stored Argon2 hash that `password` verifies against. Missing/disabled/no
+    /// password ⇒ `false`.
+    fn accepts_password(&self, password: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(hash) = self.password_ref.as_deref() else {
+            return false;
+        };
+        let Ok(parsed) = PasswordHash::new(hash) else {
+            return false;
+        };
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok()
+    }
+
     fn into_entry(self) -> DirectoryEntry {
         let attributes = self.attributes_map();
         DirectoryEntry {
@@ -162,6 +181,64 @@ impl EntryRecord {
             has_children: self.has_children,
         }
     }
+}
+
+/// A directory user authenticated by [`Db::authenticate_ldap_user`].
+#[derive(Debug, Clone)]
+pub struct LdapLoginIdentity {
+    pub dn: String,
+    /// The account's login name as stored (`uid`, else `sAMAccountName`).
+    pub login: String,
+    /// `displayName`, else `cn`.
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    /// The groups whose `member` lists this user (direct membership only).
+    pub groups: Vec<GroupMembership>,
+}
+
+/// First value of an attribute, matching the name case-insensitively (entries
+/// created over LDAP keep the client's attribute-name casing).
+fn attr_first<'a>(attrs: &'a BTreeMap<String, Vec<String>>, name: &str) -> Option<&'a str> {
+    attr_values(attrs, name).first().map(String::as_str)
+}
+
+/// All values of an attribute, matching the name case-insensitively.
+fn attr_values<'a>(attrs: &'a BTreeMap<String, Vec<String>>, name: &str) -> &'a [String] {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map_or(&[], |(_, v)| v.as_slice())
+}
+
+fn has_object_class(rec: &EntryRecord, class: &str) -> bool {
+    rec.object_classes
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(class))
+}
+
+/// A person entry that can log in: an `inetOrgPerson` / `person` / AD `user`, but
+/// never a computer account (whose AD class chain also contains `user`).
+fn is_login_user(rec: &EntryRecord) -> bool {
+    !has_object_class(rec, "computer")
+        && ["inetOrgPerson", "person", "user"]
+            .iter()
+            .any(|c| has_object_class(rec, c))
+}
+
+/// A group whose `member` attribute lists member DNs (`groupOfNames` / AD `group`).
+fn is_group(rec: &EntryRecord) -> bool {
+    has_object_class(rec, OC_GROUP) || has_object_class(rec, "group")
+}
+
+/// Whether `account` equals the entry's `uid` or `sAMAccountName`
+/// (case-insensitively).
+fn login_name_matches(rec: &EntryRecord, account: &str) -> bool {
+    let attrs = rec.attributes_map();
+    ["uid", "sAMAccountName"].iter().any(|name| {
+        attr_values(&attrs, name)
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(account))
+    })
 }
 
 fn hash_password(password: &str) -> DbResult<String> {
@@ -853,21 +930,75 @@ impl Db {
     /// (embedded LDAP server). `true` only for an existing, enabled entry whose
     /// password matches. Missing entry / disabled / no password ⇒ `false`.
     pub async fn verify_ldap_bind(&self, dn: &str, password: &str) -> DbResult<bool> {
-        let Some(rec) = self.find_entry(dn).await? else {
-            return Ok(false);
+        Ok(self
+            .find_entry(dn)
+            .await?
+            .is_some_and(|rec| rec.accepts_password(password)))
+    }
+
+    /// Authenticate a portal login against the embedded directory (the `ldap` SSO
+    /// provider). `account` is matched case-insensitively against a user entry's
+    /// `uid` or `sAMAccountName`; `password` is verified exactly as a simple bind
+    /// would. On success returns the user's DN, display attributes and the groups
+    /// (`groupOfNames` / AD `group`) whose `member` lists that DN.
+    ///
+    /// Returns `None` for an unknown or ambiguous account, a disabled or
+    /// password-less entry, or a wrong password. When no single user matches, a
+    /// throwaway hash is computed so the response time does not reveal whether the
+    /// account exists. Computer accounts never match.
+    ///
+    /// # Errors
+    /// Propagates a store read failure.
+    pub async fn authenticate_ldap_user(
+        &self,
+        account: &str,
+        password: &str,
+    ) -> DbResult<Option<LdapLoginIdentity>> {
+        let account = account.trim();
+        let recs: Vec<EntryRecord> = self.inner.query("SELECT * FROM entry").await?.take(0)?;
+
+        let mut candidates = recs
+            .iter()
+            .filter(|r| !account.is_empty() && is_login_user(r) && login_name_matches(r, account));
+        let (Some(user), None) = (candidates.next(), candidates.next()) else {
+            let salt = SaltString::generate(&mut OsRng);
+            let _ = Argon2::default().hash_password(password.as_bytes(), &salt);
+            return Ok(None);
         };
-        if !rec.enabled {
-            return Ok(false);
+        if !user.accepts_password(password) {
+            return Ok(None);
         }
-        let Some(hash) = rec.password_ref.as_deref() else {
-            return Ok(false);
-        };
-        let Ok(parsed) = PasswordHash::new(hash) else {
-            return Ok(false);
-        };
-        Ok(Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok())
+
+        let user_dn = normalize_dn(&user.dn);
+        let groups = recs
+            .iter()
+            .filter(|r| is_group(r))
+            .filter_map(|r| {
+                let attrs = r.attributes_map();
+                let is_member = attr_values(&attrs, "member")
+                    .iter()
+                    .any(|m| normalize_dn(m) == user_dn);
+                is_member.then(|| GroupMembership {
+                    dn: r.dn.clone(),
+                    cn: attr_first(&attrs, "cn").unwrap_or_default().to_string(),
+                })
+            })
+            .collect();
+
+        let attrs = user.attributes_map();
+        let login = attr_first(&attrs, "uid")
+            .or_else(|| attr_first(&attrs, "sAMAccountName"))
+            .unwrap_or(account)
+            .to_string();
+        Ok(Some(LdapLoginIdentity {
+            dn: user.dn.clone(),
+            login,
+            display_name: attr_first(&attrs, "displayName")
+                .or_else(|| attr_first(&attrs, "cn"))
+                .map(str::to_string),
+            email: attr_first(&attrs, "mail").map(str::to_string),
+            groups,
+        }))
     }
 
     /// All directory entries, for the embedded LDAP search server to filter by
@@ -2038,6 +2169,123 @@ mod tests {
             db.ldap_root_dn().await.unwrap().as_deref(),
             Some("dc=acme,dc=io")
         );
+    }
+
+    #[tokio::test]
+    async fn authenticate_ldap_user_checks_password_and_collects_groups() {
+        let (db, _dir) = test_db().await;
+        let base = db
+            .ensure_ldap_base("dc=example,dc=com", "admin")
+            .await
+            .unwrap();
+        let people = db.create_ou(&base, "People", None, "admin").await.unwrap();
+        let alice = db
+            .create_user(
+                &people.dn,
+                "alice",
+                "Alice Liddell",
+                "L",
+                Some("alice@example.com"),
+                "admin",
+            )
+            .await
+            .unwrap();
+        db.reset_password(&alice.dn, "Wonderland-42").await.unwrap();
+        let admins = db
+            .create_group(&base, "mag-admins", None, "admin")
+            .await
+            .unwrap();
+        let staff = db
+            .create_group(&base, "staff", None, "admin")
+            .await
+            .unwrap();
+        db.add_member(&admins.dn, &alice.dn).await.unwrap();
+
+        // Login name is matched case-insensitively; groups are her direct memberships.
+        let id = db
+            .authenticate_ldap_user("ALICE", "Wonderland-42")
+            .await
+            .unwrap()
+            .expect("valid credentials authenticate");
+        assert_eq!(id.login, "alice");
+        assert_eq!(id.display_name.as_deref(), Some("Alice Liddell"));
+        assert_eq!(id.email.as_deref(), Some("alice@example.com"));
+        let cns: Vec<&str> = id.groups.iter().map(|g| g.cn.as_str()).collect();
+        assert_eq!(cns, vec!["mag-admins"]);
+        assert!(!cns.contains(&staff.cn.as_str()));
+
+        // Wrong password, unknown user and empty input are all refused.
+        assert!(db
+            .authenticate_ldap_user("alice", "nope")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .authenticate_ldap_user("bob", "Wonderland-42")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db.authenticate_ldap_user("", "").await.unwrap().is_none());
+
+        // A disabled entry cannot log in even with the right password.
+        db.set_user_enabled(&alice.dn, false).await.unwrap();
+        assert!(db
+            .authenticate_ldap_user("alice", "Wonderland-42")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn authenticate_ldap_user_matches_ad_accounts_but_not_computers() {
+        let (db, _dir) = test_db().await;
+        let base = db
+            .ensure_ldap_base("dc=example,dc=com", "admin")
+            .await
+            .unwrap();
+        let users = db.create_ou(&base, "Users", None, "admin").await.unwrap();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("cn".to_string(), vec!["Carol".to_string()]);
+        attrs.insert("sAMAccountName".to_string(), vec!["carol".to_string()]);
+        attrs.insert("userPassword".to_string(), vec!["Carol-pass-1".to_string()]);
+        let user_classes = ["top", "person", "organizationalPerson", "user"];
+        db.create_entry(
+            &format!("cn=Carol,{}", users.dn),
+            user_classes.iter().map(|c| c.to_string()).collect(),
+            &attrs,
+            "admin",
+        )
+        .await
+        .unwrap();
+        // A computer account (AD class chain ends in `computer`, which extends `user`).
+        let mut pc = BTreeMap::new();
+        pc.insert("cn".to_string(), vec!["WS1".to_string()]);
+        pc.insert("sAMAccountName".to_string(), vec!["WS1$".to_string()]);
+        pc.insert(
+            "userPassword".to_string(),
+            vec!["machine-secret".to_string()],
+        );
+        let computer_classes = ["top", "person", "organizationalPerson", "user", "computer"];
+        db.create_entry(
+            &format!("cn=WS1,{}", users.dn),
+            computer_classes.iter().map(|c| c.to_string()).collect(),
+            &pc,
+            "admin",
+        )
+        .await
+        .unwrap();
+
+        let id = db
+            .authenticate_ldap_user("carol", "Carol-pass-1")
+            .await
+            .unwrap()
+            .expect("AD user authenticates by sAMAccountName");
+        assert_eq!(id.login, "carol");
+        assert!(db
+            .authenticate_ldap_user("WS1$", "machine-secret")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
