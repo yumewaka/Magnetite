@@ -1,7 +1,15 @@
 # GitLab CI/CD for the magnetite monorepo — ONE pipeline, two deployables:
-#   * CENTER  (control plane) → Kubernetes, namespace `magnetite`  (auto deploy)
+#   * CENTER  (control plane) → Kubernetes, namespace `magnetite`
 #   * SERVER  (the platform body: SSO/LDAP/DNS/Mail) → Podman Quadlet on .30 + .31
-#            (MANUAL deploy, one job per node so they roll independently)
+#            (one deploy job per node so they roll independently)
+#
+# EVERY job is MANUAL (`when: manual`): a push only REGISTERS the pipeline — build, test
+# and deploy all wait for an operator to press ▶. This keeps the heavy 21-crate build/test
+# off every push, and means a change to one deployable never auto-runs the other's jobs
+# (nor an auto center deploy). `needs:` wires the real dependencies: each deploy waits on
+# its OWN build (server build → mag1/mag2, center build → center), while build/test carry
+# `needs: []` so they are independently triggerable without stage-order coupling (an un-run
+# center build never blocks the server test, etc.).
 #
 # `rules:changes` splits the two: a center-only change never rebuilds the server (and
 # vice-versa) on the shared runner. Shared crates (magnetite-feed) and Cargo.lock /
@@ -51,27 +59,33 @@ variables:
   - rust-toolchain.toml
   - magnetite.toml
 
-# build/test rules: one pipeline per change (never both branch and MR), and only when
-# the relevant paths changed.
+# build/test rules: one pipeline per change (never both branch and MR), only when the
+# relevant paths changed, and ALWAYS `when: manual` — the job is registered on push but
+# runs only when pressed.
 .center_rules: &center_rules
   - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
     when: never
   - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     changes: *center_changes
+    when: manual
   - if: $CI_COMMIT_BRANCH
     changes: *center_changes
+    when: manual
 .server_rules: &server_rules
   - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
     when: never
-  # C-2: on the default branch ALWAYS build+test the body, regardless of what
-  # changed, so an image tagged with that commit's SHA always exists — otherwise a
-  # README-only commit would skip the build and `deploy:mag*` (which is not
-  # change-gated) would `podman pull …:<sha>` a 404.
+  # C-2: on the default branch ALWAYS register build+test for the body, regardless of
+  # what changed, so the operator can build a SHA-tagged image for ANY default-branch
+  # commit before pressing a deploy (deploy:mag* `needs` build:server). The jobs are
+  # manual, so this only makes them available — it does not run them.
   - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    when: manual
   - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     changes: *server_changes
+    when: manual
   - if: $CI_COMMIT_BRANCH
     changes: *server_changes
+    when: manual
 
 # ===========================================================================
 # CENTER (Kubernetes)
@@ -80,6 +94,7 @@ build:center:
   stage: build
   image: docker:27-cli
   rules: *center_rules
+  needs: [] # independently triggerable; not gated by any other stage/job
   before_script:
     - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
   script:
@@ -92,17 +107,21 @@ test:center:
   stage: test
   image: docker:27-cli
   rules: *center_rules
+  needs: [] # a standalone `docker build --target test`; depends on no other job
   script:
     - docker build --provenance=false --sbom=false --target test -f "$CENTER_DOCKERFILE" .
 
 deploy:center:
   stage: deploy
   image: "$OPS_IMAGE"
-  # Auto-deploy the center to k8s, but only on the default branch and only when center
-  # paths changed (never from a feature branch).
+  # MANUAL deploy of the center to k8s, only on the default branch and only when center
+  # paths changed (never from a feature branch). `needs: build:center` so it deploys the
+  # freshly-built SHA image (and is decoupled from the server jobs).
+  needs: ["build:center"]
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *center_changes
+      when: manual
   environment:
     name: center
     url: https://mag-center.yumewaka.pgw.jp
@@ -122,6 +141,7 @@ build:server:
   stage: build
   image: docker:27-cli
   rules: *server_rules
+  needs: [] # independently triggerable; not gated by any other stage/job
   before_script:
     - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
   script:
@@ -134,6 +154,7 @@ test:server:
   stage: test
   image: docker:27-cli
   rules: *server_rules
+  needs: [] # a standalone `docker build --target test`; depends on no other job
   # Whole-workspace checks (21 crates) via the body Dockerfile's `test` stage — heavy,
   # but this is the platform body. First runs may surface fmt/clippy findings to fix.
   script:
@@ -195,6 +216,7 @@ deploy:mag1:
   stage: deploy
   image: "$OPS_IMAGE"
   resource_group: magnetite-cluster
+  needs: ["build:server"] # deploys the SHA image build:server pushed; not the center jobs
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual
@@ -210,6 +232,7 @@ deploy:mag2:
   stage: deploy
   image: "$OPS_IMAGE"
   resource_group: magnetite-cluster
+  needs: ["build:server"] # deploys the SHA image build:server pushed; not the center jobs
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual
