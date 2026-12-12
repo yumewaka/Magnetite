@@ -115,10 +115,26 @@ curl -sI --resolve H.yumewaka.pgw.jp:80:10.69.134.31 http://H.yumewaka.pgw.jp/ |
 - HTTP/1.1・HTTP/2・WebSocket・大容量ボディ対応済み。upstream は http(平文)前提
   （https upstream は scheme=https 指定可、証明書検証はしない）。
 
-## 手動証明書のサービス（現状 drive / git）
+## 手動証明書のサービス（drive / git など）
 drive・git は個別の手動 Let's Encrypt 証明書（`/mnt/nfs/cert/<host>/`）を証明書ストアに登録して
-利用中（vhost の certificate_ref = 各ホスト名）。ACME 自動更新へ寄せたい場合は、当該ホストを
-`acme.domains` に追加＋再起動し、vhost の certificate_ref を `proxy-acme` に変更すればよい（任意）。
+利用していた（vhost の certificate_ref = 各ホスト名）。**手動証明書は誰も更新しないため期限切れになる**。
+
+**自動更新への切替（推奨・無停止）**：Web UI → **Proxy → 証明書** の一覧で、対象行の
+**「ACME 自動更新に切替」**を押す。証明書は**同じ名前のまま**ACME マネージャの管理下に入り、
+SAN（空なら PEM の SAN → サブジェクト CN）のホストで個別に再発行される。vhost の
+certificate_ref は変更不要。期限切れ・期限間近なら約1分以内に自動で再発行が始まる
+（すぐ試したいときは「今すぐ更新」）。前提：ACME 設定が「有効」であること（共有ドメイン欄は空でも可）、
+各ホストの公開 DNS が Magnetite を向き :80 が LE から到達できること、ワイルドカード不可（HTTP-01）。
+
+## 更新状況の確認と失敗時の対応
+- 証明書一覧の「自動更新」列に、方式（手動 / ACME / ACME（共有））、最終更新日時、
+  失敗時は**連続失敗回数とエラー内容（どのホストがなぜ検証に失敗したか）**が表示される。
+- 失敗するとアラート（Proxy、`acme:<証明書名>`）が上がる。残り7日以下・期限切れ・未発行は Critical。
+  失敗が続く間は約1日ごとに再通知。失敗後の再試行は15分間隔（「今すぐ更新」は間隔を無視して即実行）。
+- 有効な TLS vhost が使っている証明書は、ACME 管理か手動かに関わらず**残り14日以下で毎日アラート**
+  （`cert-expiry:<証明書名>`）。
+- 共有 SAN 証明書（`proxy-acme`）は**1ホストでも検証に失敗すると全体が更新できない**。DNS を外した/
+  廃止したホストは ACME 設定の「ドメイン」から外すか、ホストごとの証明書に分けて個別管理にする。
 
 ## 参考：現在の登録例（mag-center）
 - acme.domains に `mag-center.yumewaka.pgw.jp`、certificate_name=`proxy-acme`（本番）

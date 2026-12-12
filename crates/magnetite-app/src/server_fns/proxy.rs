@@ -4,7 +4,7 @@
 use crate::types::ProxyMetrics;
 use leptos::prelude::*;
 use magnetite_core::domains::proxy::model::{
-    AclRule, Certificate, ForwardRule, ForwardUser, IpBlock, VirtualHost,
+    AclRule, AcmeCertStatus, Certificate, ForwardRule, ForwardUser, IpBlock, VirtualHost,
 };
 
 #[cfg(feature = "ssr")]
@@ -705,11 +705,6 @@ pub async fn save_acme_config(
         .map(|d| d.trim().to_ascii_lowercase())
         .filter(|d| !d.is_empty() && seen.insert(d.clone()))
         .collect();
-    if config.enabled && config.domains.is_empty() {
-        return Err(ServerFnError::new(
-            "ACME を有効にするには少なくとも1つのドメインが必要です。".to_string(),
-        ));
-    }
     config.contact_email = config
         .contact_email
         .map(|e| e.trim().to_string())
@@ -730,5 +725,129 @@ pub async fn save_acme_config(
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
     audit_proxy(&user, ActionKind::Control, "acme_config", "singleton").await;
+    Ok(())
+}
+
+// ---- ACME per-certificate renewal (status / switch / renew now) -------------
+
+/// One ACME-renewed certificate's state for the certificates page.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AcmeCertState {
+    /// Certificate name in the cert store.
+    pub name: String,
+    /// `true` for the shared SAN certificate configured in the ACME settings.
+    pub shared: bool,
+    /// The ACME manager's last outcome on this node.
+    pub status: AcmeCertStatus,
+    /// A 「今すぐ更新」 request the manager has not started yet.
+    pub renew_pending: bool,
+}
+
+/// The renewal state of every certificate the ACME manager renews: the shared SAN
+/// certificate (when ACME has domains configured) and each `acme_managed` certificate.
+#[server(ListAcmeCertStates, "/api")]
+pub async fn list_acme_cert_states() -> Result<Vec<AcmeCertState>, ServerFnError> {
+    use crate::server_fns::auth::require;
+    use crate::state::AppState;
+    use magnetite_core::authz::ActionClass;
+
+    require(ActionClass::Read).await?;
+    let state = expect_context::<AppState>();
+    let db = &state.db;
+    let err = |e: magnetite_db::DbError| ServerFnError::new(e.to_string());
+    let shared_name = db
+        .get_acme_config()
+        .await
+        .map_err(err)?
+        .filter(|c| c.domains.iter().any(|d| !d.trim().is_empty()))
+        .map(|c| {
+            c.certificate_name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| "acme".to_string())
+        });
+    let mut names: Vec<(String, bool)> = shared_name.into_iter().map(|n| (n, true)).collect();
+    for cert in db.list_certificates().await.map_err(err)? {
+        if cert.acme_managed && !names.iter().any(|(n, _)| *n == cert.name) {
+            names.push((cert.name, false));
+        }
+    }
+    let mut states = Vec::with_capacity(names.len());
+    for (name, shared) in names {
+        let status = db.acme_cert_status(&name).await.map_err(err)?;
+        let requested = db.acme_renewal_requested_at(&name).await.map_err(err)?;
+        let renew_pending = match (requested, status.last_attempt_at) {
+            (Some(req), Some(attempt)) => req > attempt,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        states.push(AcmeCertState {
+            name,
+            shared,
+            status,
+            renew_pending,
+        });
+    }
+    Ok(states)
+}
+
+/// Switch a certificate between ACME automatic renewal (`managed = true`: the ACME manager
+/// re-issues it in place, under the same name, for the hosts on its SAN — vhosts keep
+/// referencing it unchanged) and manual management. Enabling it while ACME is disabled is
+/// refused, since nothing would renew it.
+#[server(SetCertificateAcme, "/api")]
+pub async fn set_certificate_acme(name: String, managed: bool) -> Result<(), ServerFnError> {
+    use crate::server_fns::auth::require;
+    use crate::state::AppState;
+    use magnetite_core::authz::ActionClass;
+    use magnetite_core::models::common::ActionKind;
+
+    let user = require(ActionClass::Write).await?;
+    let state = expect_context::<AppState>();
+    let db = &state.db;
+    if managed {
+        let enabled = db
+            .get_acme_config()
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?
+            .is_some_and(|c| c.enabled);
+        if !enabled {
+            return Err(ServerFnError::new(
+                "ACME が無効です。先に「ACME 自動証明書」の設定で「有効」にして保存してください。",
+            ));
+        }
+    }
+    db.set_certificate_acme_managed(&name, managed)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    audit_proxy(&user, ActionKind::Update, "certificate_acme", &name).await;
+    Ok(())
+}
+
+/// Ask the ACME manager to renew an ACME-renewed certificate now, regardless of its
+/// remaining validity or the failure back-off. Picked up within about a minute.
+#[server(RequestAcmeRenewal, "/api")]
+pub async fn request_acme_renewal(name: String) -> Result<(), ServerFnError> {
+    use crate::server_fns::auth::require;
+    use crate::state::AppState;
+    use magnetite_core::authz::ActionClass;
+    use magnetite_core::models::common::ActionKind;
+
+    let user = require(ActionClass::Control).await?;
+    let renewable = list_acme_cert_states()
+        .await?
+        .iter()
+        .any(|s| s.name == name);
+    if !renewable {
+        return Err(ServerFnError::new(
+            "この証明書は ACME 自動更新の対象ではありません。先に「ACME 自動更新に切替」を行ってください。",
+        ));
+    }
+    let state = expect_context::<AppState>();
+    state
+        .db
+        .request_acme_renewal(&name)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    audit_proxy(&user, ActionKind::Control, "certificate_renew", &name).await;
     Ok(())
 }

@@ -5,6 +5,7 @@ pub mod model;
 pub mod validate;
 
 pub use model::{
-    AclAction, AclRule, AclScope, CertStatus, Certificate, ForwardRule, ForwardRuleKind,
-    ForwardUser, IpBlock, LbStrategy, ProxyMode, Upstream, UpstreamScheme, VirtualHost,
+    AclAction, AclRule, AclScope, AcmeCertStatus, CertStatus, Certificate, ForwardRule,
+    ForwardRuleKind, ForwardUser, IpBlock, LbStrategy, ProxyMode, Upstream, UpstreamScheme,
+    VirtualHost,
 };

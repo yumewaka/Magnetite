@@ -99,7 +99,31 @@ pub struct Certificate {
     pub not_before: DateTime<Utc>,
     pub not_after: DateTime<Utc>,
     pub key_present: bool,
+    /// Renewed automatically by the ACME manager (re-issued in place under the same name,
+    /// for the hosts on its SAN). Independent of the shared ACME SAN certificate configured
+    /// in the ACME settings, which is always managed. Absent on older rows ⇒ `false`.
+    #[serde(default)]
+    pub acme_managed: bool,
     // cert_pem / chain_pem are stored server-side and never projected here.
+}
+
+/// The ACME manager's last issuance/renewal outcome for one certificate. Node-local
+/// (each node records what its own manager did); shown on the certificates page so a
+/// failing renewal is visible before the certificate expires.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeCertStatus {
+    /// When the manager last tried to issue/renew this certificate.
+    #[serde(default)]
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    /// When an issuance/renewal last succeeded.
+    #[serde(default)]
+    pub last_success_at: Option<DateTime<Utc>>,
+    /// The last attempt's error (`None` when it succeeded).
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Failed attempts in a row since the last success.
+    #[serde(default)]
+    pub consecutive_failures: u32,
 }
 
 /// Derived certificate expiry status (AC-17 / PX-04).

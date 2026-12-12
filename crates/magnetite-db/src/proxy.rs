@@ -8,7 +8,8 @@ use crate::store::Db;
 use chrono::Utc;
 use magnetite_core::config::AcmeConfig;
 use magnetite_core::domains::proxy::model::{
-    AclAction, AclRule, AclScope, Certificate, IpBlock, LbStrategy, ProxyMode, VirtualHost,
+    AclAction, AclRule, AclScope, AcmeCertStatus, Certificate, IpBlock, LbStrategy, ProxyMode,
+    VirtualHost,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{RecordId, SurrealValue};
@@ -20,6 +21,16 @@ const MSG_HOSTNAME_DUP: &str = "同じホスト名とパスの組み合わせが
 fn path_key(path_prefix: &Option<String>) -> &str {
     path_prefix.as_deref().unwrap_or("")
 }
+/// `proxy_kv` key holding the ACME manager's last outcome for one certificate.
+fn acme_status_key(name: &str) -> String {
+    format!("acme_status:{name}")
+}
+
+/// `proxy_kv` key holding when a renewal of one certificate was requested from the Web UI.
+fn acme_renew_key(name: &str) -> String {
+    format!("acme_renew_request:{name}")
+}
+
 const MSG_CERT_DUP: &str = "同じ証明書名が既に存在します。";
 const MSG_REFERENCED: &str = "他の設定から参照されているため削除できません。";
 
@@ -117,6 +128,10 @@ struct CertRecord {
     #[serde(default)]
     key_pem: Option<String>,
     key_present: bool,
+    /// Renewed in place by the ACME manager. Absent on rows written before per-certificate
+    /// ACME existed ⇒ `false` (manually managed).
+    #[serde(default)]
+    acme_managed: bool,
     created_at: String,
     updated_at: String,
     created_by: String,
@@ -166,6 +181,7 @@ impl CertRecord {
             not_before: parse_rfc3339(&self.not_before),
             not_after: parse_rfc3339(&self.not_after),
             key_present: self.key_present,
+            acme_managed: self.acme_managed,
         }
     }
 }
@@ -403,6 +419,7 @@ impl Db {
             chain_pem: chain_pem.filter(|c| !c.is_empty()).map(|c| c.to_string()),
             key_pem: key_pem.map(|k| k.to_string()),
             key_present: key_pem.is_some(),
+            acme_managed: false,
             created_at: now.clone(),
             updated_at: now,
             created_by: actor.to_string(),
@@ -509,6 +526,78 @@ impl Db {
         }
         let _: Option<CertRecord> = self.inner.delete(("certificate", id)).await?;
         Ok(())
+    }
+
+    /// Mark a certificate as renewed automatically by the ACME manager (`true`) or as
+    /// manually managed (`false`). The manager re-issues an ACME-managed certificate in
+    /// place, under the same name, for the hosts on its SAN — so the vhosts referencing it
+    /// need no change. Bumps `updated_at` so the change replicates.
+    ///
+    /// # Errors
+    /// [`DbError::NotFound`] when no certificate has that name; a store error otherwise.
+    pub async fn set_certificate_acme_managed(&self, name: &str, managed: bool) -> DbResult<()> {
+        let Some(existing) = self.find_cert(name).await? else {
+            return Err(DbError::NotFound);
+        };
+        let _: Vec<CertRecord> = self
+            .inner
+            .query("UPDATE type::record('certificate', $id) SET acme_managed = $m, updated_at = $t")
+            .bind(("id", record_key(&existing.id)))
+            .bind(("m", managed))
+            .bind(("t", to_rfc3339(Utc::now())))
+            .await?
+            .take(0)?;
+        Ok(())
+    }
+
+    // ---- ACME per-certificate status / renewal requests (node-local) -------
+
+    /// The ACME manager's last outcome for certificate `name` (default when it has never
+    /// tried). Stored in `proxy_kv`, which is not replicated: it describes THIS node.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn acme_cert_status(&self, name: &str) -> DbResult<AcmeCertStatus> {
+        Ok(self
+            .get_proxy_kv(&acme_status_key(name))
+            .await?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default())
+    }
+
+    /// Record the ACME manager's outcome for certificate `name`.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn set_acme_cert_status(&self, name: &str, status: &AcmeCertStatus) -> DbResult<()> {
+        let json = serde_json::to_string(status).unwrap_or_default();
+        self.set_proxy_kv(&acme_status_key(name), &json).await
+    }
+
+    /// Ask the ACME manager to renew certificate `name` now (the Web UI's 「今すぐ更新」),
+    /// regardless of its remaining validity or the failure back-off. The manager honours a
+    /// request newer than its last attempt, so no clean-up is needed afterwards.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn request_acme_renewal(&self, name: &str) -> DbResult<()> {
+        self.set_proxy_kv(&acme_renew_key(name), &to_rfc3339(Utc::now()))
+            .await
+    }
+
+    /// When a renewal of certificate `name` was last requested from the Web UI, if ever.
+    ///
+    /// # Errors
+    /// A store error.
+    pub async fn acme_renewal_requested_at(
+        &self,
+        name: &str,
+    ) -> DbResult<Option<chrono::DateTime<Utc>>> {
+        Ok(self
+            .get_proxy_kv(&acme_renew_key(name))
+            .await?
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|t| t.with_timezone(&Utc)))
     }
 
     // ---- Proxy key/value store -------------------------------------------
@@ -801,6 +890,10 @@ pub struct ReplCertificate {
     pub cert_pem: String,
     pub chain_pem: Option<String>,
     pub key_pem: Option<String>,
+    /// Whether the primary renews it via ACME (carried so a promoted secondary keeps
+    /// renewing it). Absent from older primaries' feeds ⇒ `false`.
+    #[serde(default)]
+    pub acme_managed: bool,
 }
 
 /// A full snapshot of the reverse-proxy configuration for Tier-C replication: a
@@ -857,6 +950,7 @@ impl Db {
                 cert_pem: c.cert_pem,
                 chain_pem: c.chain_pem,
                 key_pem: c.key_pem,
+                acme_managed: c.acme_managed,
             })
             .collect();
 
@@ -918,6 +1012,7 @@ impl Db {
                 chain_pem: c.chain_pem.clone(),
                 key_pem: c.key_pem.clone(),
                 key_present: c.key_pem.as_deref().is_some_and(|k| !k.trim().is_empty()),
+                acme_managed: c.acme_managed,
                 created_at: now.clone(),
                 updated_at: now.clone(),
                 created_by: "replication".into(),
@@ -1133,6 +1228,104 @@ mod tests {
         assert_eq!(
             after.domains,
             vec!["a.example.com".to_string(), "b.example.com".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn acme_managed_flag_survives_renewal_and_replication() {
+        let (db, _dir) = test_db().await;
+        let now = Utc::now();
+        let pem = "-----BEGIN CERTIFICATE-----
+c
+-----END CERTIFICATE-----";
+        db.create_certificate(
+            "drive",
+            "CN=drive.example.com",
+            "R3",
+            &["drive.example.com".to_string()],
+            now,
+            now + chrono::Duration::days(90),
+            pem,
+            None,
+            Some("key"),
+            "admin",
+        )
+        .await
+        .unwrap();
+        // A manually registered certificate starts unmanaged.
+        assert!(!db.list_certificates().await.unwrap()[0].acme_managed);
+
+        db.set_certificate_acme_managed("drive", true)
+            .await
+            .unwrap();
+        assert!(db.list_certificates().await.unwrap()[0].acme_managed);
+        // An ACME re-issue (upsert under the same name) keeps the flag.
+        db.upsert_certificate(
+            "drive",
+            "CN=drive.example.com",
+            "ACME",
+            &["drive.example.com".to_string()],
+            now,
+            now + chrono::Duration::days(90),
+            pem,
+            None,
+            Some("key2"),
+            "acme",
+        )
+        .await
+        .unwrap();
+        assert!(db.list_certificates().await.unwrap()[0].acme_managed);
+        // The replication feed carries it to a secondary.
+        let feed = db.proxy_repl_feed().await.unwrap();
+        assert!(feed.certificates[0].acme_managed);
+        let (peer, _peer_dir) = test_db().await;
+        assert!(peer.apply_proxy_repl(&feed).await.unwrap());
+        assert!(peer.list_certificates().await.unwrap()[0].acme_managed);
+
+        db.set_certificate_acme_managed("drive", false)
+            .await
+            .unwrap();
+        assert!(!db.list_certificates().await.unwrap()[0].acme_managed);
+        assert!(matches!(
+            db.set_certificate_acme_managed("missing", true).await,
+            Err(DbError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn acme_status_and_renewal_requests_round_trip() {
+        let (db, _dir) = test_db().await;
+        assert_eq!(
+            db.acme_cert_status("drive").await.unwrap(),
+            AcmeCertStatus::default()
+        );
+        assert!(db
+            .acme_renewal_requested_at("drive")
+            .await
+            .unwrap()
+            .is_none());
+
+        let status = AcmeCertStatus {
+            last_attempt_at: Some(Utc::now()),
+            last_success_at: None,
+            last_error: Some("validation failed".into()),
+            consecutive_failures: 2,
+        };
+        db.set_acme_cert_status("drive", &status).await.unwrap();
+        db.request_acme_renewal("drive").await.unwrap();
+
+        let got = db.acme_cert_status("drive").await.unwrap();
+        assert_eq!(got.last_error.as_deref(), Some("validation failed"));
+        assert_eq!(got.consecutive_failures, 2);
+        assert!(db
+            .acme_renewal_requested_at("drive")
+            .await
+            .unwrap()
+            .is_some());
+        // Per-certificate: another name is untouched.
+        assert_eq!(
+            db.acme_cert_status("git").await.unwrap(),
+            AcmeCertStatus::default()
         );
     }
 

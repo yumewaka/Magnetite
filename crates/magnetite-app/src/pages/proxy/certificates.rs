@@ -6,7 +6,8 @@ use crate::components::confirm_dialog::ConfirmDialog;
 use crate::components::toast::use_toast;
 use crate::components::ui::{EmptyState, ErrorState, LoadingState, PageHeader};
 use crate::server_fns::proxy::{
-    get_acme_config, list_certificates, CreateCertificate, DeleteCertificate, SaveAcmeConfig,
+    get_acme_config, list_acme_cert_states, list_certificates, AcmeCertState, CreateCertificate,
+    DeleteCertificate, RequestAcmeRenewal, SaveAcmeConfig, SetCertificateAcme,
 };
 use leptos::prelude::*;
 use magnetite_core::config::AcmeConfig;
@@ -17,6 +18,27 @@ fn badge(status: CertStatus) -> (&'static str, &'static str) {
         CertStatus::Valid => ("badge badge-success", "有効"),
         CertStatus::ExpiringSoon => ("badge badge-warning", "まもなく期限切れ"),
         CertStatus::Expired => ("badge badge-danger", "期限切れ"),
+    }
+}
+
+/// The ACME manager's last outcome as one line for the certificate table.
+fn acme_status_line(state: &AcmeCertState) -> String {
+    let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%d %H:%M UTC").to_string();
+    if state.renew_pending {
+        return "更新を要求済み（約1分以内に開始）".to_string();
+    }
+    match (&state.status.last_error, state.status.last_attempt_at) {
+        (Some(_), Some(at)) => format!(
+            "更新失敗 {} 回連続（最終試行 {}）",
+            state.status.consecutive_failures,
+            fmt(at)
+        ),
+        (Some(_), None) => "更新できません".to_string(),
+        (None, _) => state
+            .status
+            .last_success_at
+            .map(|t| format!("最終更新 {}", fmt(t)))
+            .unwrap_or_else(|| "期限が近づくと自動更新".to_string()),
     }
 }
 
@@ -106,6 +128,37 @@ pub fn CertificatesPage() -> impl IntoView {
         }
     });
 
+    // ---- Per-certificate ACME renewal (switch / renew now / status) ----
+    let acme_states = Resource::new(move || reload.get(), |_| list_acme_cert_states());
+    let set_acme = ServerAction::<SetCertificateAcme>::new();
+    Effect::new(move |_| {
+        if let Some(result) = set_acme.value().get() {
+            match result {
+                Ok(()) => {
+                    toast.success(
+                        "自動更新の設定を変更しました（約1分以内に ACME マネージャが反映）。",
+                    );
+                    reload.update(|n| *n += 1);
+                }
+                Err(e) => toast.error(e.to_string()),
+            }
+        }
+    });
+    let renew = ServerAction::<RequestAcmeRenewal>::new();
+    Effect::new(move |_| {
+        if let Some(result) = renew.value().get() {
+            match result {
+                Ok(()) => {
+                    toast.success(
+                        "更新を要求しました。約1分以内に開始します（結果はこの一覧に表示）。",
+                    );
+                    reload.update(|n| *n += 1);
+                }
+                Err(e) => toast.error(e.to_string()),
+            }
+        }
+    });
+
     // ---- ACME automatic-certificate settings (DB-backed, hot-reloaded) ----
     let acme = Resource::new(move || reload.get(), |_| get_acme_config());
     let acme_enabled = RwSignal::new(false);
@@ -176,6 +229,9 @@ pub fn CertificatesPage() -> impl IntoView {
             <p class="field-label" style="margin:0 0 .75rem">
                 "設定は即時 DB 反映され、ACME マネージャが約1分以内に取り込みます。ドメインを追加すると共有 SAN 証明書が自動で再発行されます（再起動不要）。"
             </p>
+            <p class="hint" style="margin:0 0 .75rem">
+                "手動登録した証明書も、下の一覧の「ACME 自動更新に切替」で同じ名前のまま自動更新の対象にできます（vhost の設定変更は不要。ドメイン欄が空でも可）。期限切れの証明書は切替後に「今すぐ更新」で即時再発行できます。"
+            </p>
             <form class="config-form" on:submit=submit_acme>
                 <label class="field field-inline">
                     <input type="checkbox" prop:checked=move || acme_enabled.get() on:change=move |ev| acme_enabled.set(event_target_checked(&ev))/>
@@ -214,6 +270,8 @@ pub fn CertificatesPage() -> impl IntoView {
 
         <Suspense fallback=|| view! { <LoadingState/> }>
             {move || {
+                let states: Vec<AcmeCertState> =
+                    acme_states.get().and_then(Result::ok).unwrap_or_default();
                 certs.get().map(|res| match res {
                     Err(_) => view! { <ErrorState on_retry=Callback::new(move |_| reload.update(|n| *n += 1))/> }.into_any(),
                     Ok(list) if list.is_empty() => view! { <EmptyState message=Signal::derive(|| "証明書がありません。".to_string())/> }.into_any(),
@@ -224,19 +282,49 @@ pub fn CertificatesPage() -> impl IntoView {
                             let id_d = c.id.clone();
                             let name_d = c.name.clone();
                             let not_after_s = c.not_after.format("%Y-%m-%d").to_string();
+                            let state = states.iter().find(|s| s.name == c.name).cloned();
+                            let shared = state.as_ref().is_some_and(|s| s.shared);
+                            let mode = match (&state, shared) {
+                                (Some(_), true) => "ACME（共有）",
+                                (Some(_), false) => "ACME",
+                                (None, _) => "手動",
+                            };
+                            let status_line = state.as_ref().map(acme_status_line);
+                            let last_error = state.as_ref().and_then(|s| s.status.last_error.clone());
+                            let name_switch = c.name.clone();
+                            let name_renew = c.name.clone();
+                            let name_unmanage = c.name.clone();
+                            let actions = match (&state, shared) {
+                                (None, _) => view! {
+                                    <button class="btn btn-secondary btn-sm" title="この証明書を同じ名前のまま ACME で自動更新する" prop:disabled=move || set_acme.pending().get() on:click=move |_| { set_acme.dispatch(SetCertificateAcme { name: name_switch.clone(), managed: true }); }>"ACME 自動更新に切替"</button>
+                                }.into_any(),
+                                (Some(_), true) => view! {
+                                    <button class="btn btn-secondary btn-sm" prop:disabled=move || renew.pending().get() on:click=move |_| { renew.dispatch(RequestAcmeRenewal { name: name_renew.clone() }); }>"今すぐ更新"</button>
+                                }.into_any(),
+                                (Some(_), false) => view! {
+                                    <button class="btn btn-secondary btn-sm" prop:disabled=move || renew.pending().get() on:click=move |_| { renew.dispatch(RequestAcmeRenewal { name: name_renew.clone() }); }>"今すぐ更新"</button>
+                                    <button class="btn btn-secondary btn-sm" title="手動管理に戻す（自動更新を止める）" prop:disabled=move || set_acme.pending().get() on:click=move |_| { set_acme.dispatch(SetCertificateAcme { name: name_unmanage.clone(), managed: false }); }>"自動更新を解除"</button>
+                                }.into_any(),
+                            };
                             view! {
                                 <tr>
                                     <td>{c.name.clone()}</td>
                                     <td class="mono">{c.subject.clone()}</td>
                                     <td>{not_after_s}</td>
                                     <td><span class=cls><span class="badge-dot"></span>{label}</span></td>
+                                    <td>
+                                        <div>{mode}</div>
+                                        {status_line.map(|l| view! { <div class="hint">{l}</div> })}
+                                        {last_error.map(|e| view! { <div class="field-error" style="white-space:normal;word-break:break-word">{e}</div> })}
+                                    </td>
                                     <td class="row-actions">
+                                        {actions}
                                         <button class="icon-button" title="削除" on:click=move |_| { delete_target.set(Some((id_d.clone(), name_d.clone()))); confirm_open.set(true); }>"\u{1F5D1}"</button>
                                     </td>
                                 </tr>
                             }
                         }).collect_view();
-                        view! { <table class="data-table"><thead><tr><th>"証明書名"</th><th>"サブジェクト"</th><th>"有効終了"</th><th>"期限"</th><th>"操作"</th></tr></thead><tbody>{rows}</tbody></table> }.into_any()
+                        view! { <table class="data-table"><thead><tr><th>"証明書名"</th><th>"サブジェクト"</th><th>"有効終了"</th><th>"期限"</th><th>"自動更新"</th><th>"操作"</th></tr></thead><tbody>{rows}</tbody></table> }.into_any()
                     }
                 })
             }}
